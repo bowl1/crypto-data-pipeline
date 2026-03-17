@@ -23,8 +23,18 @@ The focus is producing trusted, queryable, multi-source market data with full ob
 
 ```
 Binance API  ──┐
-               ├──> AWS S3 (raw Parquet) ──> Databricks External Table ──> dbt ──> Delta Tables ──> DQ checks ──> report
-Coinbase API ──┘
+               ├──> S3 raw Parquet ──> CONVERT TO DELTA ──> raw.raw_ohlcv (external Delta)
+Coinbase API ──┘                                                     │
+                                                                     ▼
+                                                          stg_ohlcv (Silver Delta table)
+                                                                     │
+                                              ┌──────────────────────┼────────────────────┐
+                                              ▼                      ▼                    ▼
+                                    mart_ohlcv_joined    mart_ohlcv_canonical   mart_data_health_daily
+                                    (Gold Delta, MERGE)  (Gold Delta, MERGE)    (Gold Delta, MERGE)
+                                                                     │
+                                                                     ▼
+                                                           DQ checks ──> report
 ```
 
 ```
@@ -34,7 +44,17 @@ extract_binance  ──┐
 extract_coinbase ──┘
 ```
 
-No `setup_tables` task needed — the Databricks external table is registered by each extractor via `databricks_io.py` (idempotent).
+### Lakehouse Layers
+
+| Layer | Table | Format | Description |
+|-------|-------|--------|-------------|
+| **Raw** | `raw.raw_ohlcv` | External Delta | S3 Parquet converted to Delta in place — no data moved |
+| **Silver** | `stg_ohlcv` | Managed Delta | Cleaned, typed, deduplicated — full rebuild each run |
+| **Gold** | `mart_ohlcv_joined` | Managed Delta | Incremental MERGE — only new candles processed |
+| **Gold** | `mart_ohlcv_canonical` | Managed Delta | Incremental MERGE — trusted price with confidence score |
+| **Gold** | `mart_data_health_daily` | Managed Delta | Incremental MERGE — daily health metrics per source |
+
+Raw uses `CONVERT TO DELTA` which adds a `_delta_log/` transaction log to the existing S3 Parquet files — no data duplication, full Delta benefits (time travel, ACID, schema enforcement).
 
 ## ⚙️ Tech Stack
 
@@ -110,12 +130,13 @@ dbt mart outputs live in Databricks Delta Tables (not S3 Parquet files).
 
 ## ✨ Key Engineering Features
 
-- **Incremental loads** — `state.py` checkpoints the last successful run per source+symbol
-- **Idempotency** — S3 writes overwrite by date partition; `MSCK REPAIR TABLE` re-registers partitions safely
-- **Hive partitioning** — S3 paths follow `source=.../symbol=.../dt=...` for efficient partition pruning in Databricks
-- **External table pattern** — raw data stays in S3 (cheap storage); Databricks adds a queryable layer on top without copying data
-- **Schema normalisation** — Binance and Coinbase have different API response formats; both are mapped to the same schema in `normalize.py`
-- **Separation of concerns** — ingestion (Python), transformation (dbt on Databricks), and DQ are three fully independent layers
+- **Full Delta lakehouse layering** — raw (external Delta) → Silver (managed Delta) → Gold (incremental Delta MERGE). Every layer has ACID transactions, time travel, and schema enforcement
+- **Incremental Gold layer** — mart models use `{% if is_incremental() %}` with a 48h lookback window. Delta MERGE updates existing rows and inserts new ones atomically — no full rebuild each run
+- **CONVERT TO DELTA** — raw S3 Parquet is converted to Delta format in place via `databricks_io.py`. Adds a `_delta_log/` transaction log without moving or duplicating data
+- **Incremental ingestion** — `state.py` checkpoints the last successful run per source+symbol so only new candles are fetched from the APIs
+- **Hive partitioning** — S3 paths follow `source=.../symbol=.../dt=...` for efficient partition pruning; Databricks uses these to skip irrelevant files
+- **Schema normalisation** — Binance (list-of-lists) and Coinbase (different column order) are both mapped to the same schema in `normalize.py` before any data touches storage
+- **Separation of concerns** — ingestion (Python + S3), transformation (dbt on Databricks), and DQ are three fully independent layers
 
 ## 🔍 Data Quality Checks
 

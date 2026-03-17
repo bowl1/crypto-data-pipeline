@@ -5,10 +5,26 @@
 --   high confidence  -> both sources agree (diff < 0.5%): take average
 --   medium confidence -> both sources present but disagree: trust Coinbase (regulated US exchange)
 --   low confidence   -> only one source available: use whatever we have
+--
+-- Materialization: incremental Delta table with MERGE strategy.
+-- This is the most downstream Gold table — only new/updated candles are merged in.
+-- Delta ensures the canonical price is always up to date without a full rebuild.
+
+{{
+    config(
+        unique_key=['symbol_std', 'interval', 'open_time_utc']
+    )
+}}
 
 with joined as (
 
     select * from {{ ref('mart_ohlcv_joined') }}
+    {% if is_incremental() %}
+    -- Only recompute candles that were updated in this run (48h lookback)
+    where open_time_utc > (
+        select timestampadd(HOUR, -48, max(open_time_utc)) from {{ this }}
+    )
+    {% endif %}
 
 )
 

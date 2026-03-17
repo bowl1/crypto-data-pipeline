@@ -14,15 +14,20 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
-# Configure materialization per folder.
-# On Databricks, tables are Delta format by default.
-# Staging models are views (no data copy, just a named query on top of the external table).
-# Mart models are Delta Tables (ACID transactions, time travel, efficient reads).
+# Lakehouse layering on Databricks:
+#
+#   raw layer    → external Delta table (S3, registered by databricks_io.py)
+#   staging layer → managed Delta table (Silver: cleaned, deduplicated)
+#   marts layer   → managed Delta tables (Gold: incremental merge, business-ready)
+#
+# Using Delta throughout gives ACID transactions, time travel, and schema enforcement
+# at every layer — not just at the top of the pipeline.
 models:
   crypto_de:
     staging:
-      +materialized: view
-    marts:
       +materialized: table
-      +file_format: delta          # explicit Delta format (Databricks default, but stated clearly)
-      +incremental_strategy: merge # when run incrementally, use Delta MERGE instead of INSERT OVERWRITE
+      +file_format: delta          # Silver layer: materialized as Delta, not a view
+    marts:
+      +materialized: incremental   # Gold layer: Delta MERGE on each run (not full rebuild)
+      +incremental_strategy: merge
+      +file_format: delta

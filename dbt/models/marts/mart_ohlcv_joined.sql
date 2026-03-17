@@ -1,6 +1,17 @@
 -- mart_ohlcv_joined: Side-by-side comparison of Binance vs Coinbase prices.
 -- This is the key table for detecting price discrepancies between exchanges.
 -- Use it to spot data quality issues or genuine arbitrage opportunities.
+--
+-- Materialization: incremental Delta table with MERGE strategy.
+-- On each run, only candles newer than (max_open_time - 48h) are processed.
+-- Delta MERGE deduplicates on (symbol_std, interval, open_time_utc) atomically.
+-- The 48h lookback matches the pipeline's overlap window for late-arriving candles.
+
+{{
+    config(
+        unique_key=['symbol_std', 'interval', 'open_time_utc']
+    )
+}}
 
 with binance as (
 
@@ -16,6 +27,12 @@ with binance as (
         volume  as vol_binance
     from {{ ref('stg_ohlcv') }}
     where source = 'binance'
+    {% if is_incremental() %}
+    -- Only process new candles; 48h lookback catches late arrivals
+    and open_time_utc > (
+        select timestampadd(HOUR, -48, max(open_time_utc)) from {{ this }}
+    )
+    {% endif %}
 
 ),
 
@@ -33,6 +50,11 @@ coinbase as (
         volume  as vol_coinbase
     from {{ ref('stg_ohlcv') }}
     where source = 'coinbase'
+    {% if is_incremental() %}
+    and open_time_utc > (
+        select timestampadd(HOUR, -48, max(open_time_utc)) from {{ this }}
+    )
+    {% endif %}
 
 ),
 
@@ -77,18 +99,14 @@ select
     vol_binance,
     vol_coinbase,
 
-    -- Absolute price difference between the two sources
     abs(close_binance - close_coinbase) as abs_diff_close,
 
-    -- Percentage difference relative to Binance price
-    -- We divide by Binance because it has higher volume and is the primary reference
     case
         when close_binance is not null and close_binance != 0
         then abs(close_binance - close_coinbase) / close_binance * 100
         else null
     end as pct_diff_close,
 
-    -- Which sources are missing for this candle?
     case
         when close_binance is null  and close_coinbase is null  then 'both'
         when close_binance is null  and close_coinbase is not null then 'binance'
@@ -96,8 +114,6 @@ select
         else 'none'
     end as missing_source,
 
-    -- Flag candles where prices diverge more than 0.5% (config threshold)
-    -- This could mean a data error or genuine market dislocation
     case
         when close_binance is not null
          and close_coinbase is not null

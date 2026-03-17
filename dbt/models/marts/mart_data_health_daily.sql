@@ -1,6 +1,16 @@
 -- mart_data_health_daily: Daily summary of data quality metrics per source+symbol.
 -- This is the "health dashboard" table - run this to see if the pipeline is working.
 -- Alert if missing_candles > 2 or freshness_lag_hours > 2.
+--
+-- Materialization: incremental Delta table, keyed on (dt, symbol_std, source).
+-- Each daily run merges the latest health metrics — previous days are never recomputed
+-- unless the pipeline is backfilled.
+
+{{
+    config(
+        unique_key=['dt', 'symbol_std', 'source']
+    )
+}}
 
 with candle_counts as (
 
@@ -38,8 +48,8 @@ with_expected as (
         24 - actual_candles as missing_candles,
 
         -- Freshness: how many hours since the last candle in this day's batch
-        -- PostgreSQL syntax: extract epoch gets seconds, divide by 3600 for hours
-        EXTRACT(EPOCH FROM (current_timestamp - latest_candle_utc)) / 3600 as freshness_lag_hours
+        -- Spark SQL: timestampdiff returns integer hours between two timestamps
+        timestampdiff(HOUR, latest_candle_utc, current_timestamp()) as freshness_lag_hours
 
     from candle_counts
 
