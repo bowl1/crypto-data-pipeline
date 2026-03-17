@@ -6,7 +6,8 @@
       "Bash(git commit:*)",
       "Bash(git checkout:*)",
       "Bash(ls -la /Users/libowen/github/crypto_de/.env*)",
-      "Bash(/Users/libowen/github/crypto_de/.env.example:*)"
+      "Bash(/Users/libowen/github/crypto_de/.env.example:*)",
+      "Bash(/Users/libowen/github/crypto_de/docker/init-db.sql:*)"
     ]
   }
 }

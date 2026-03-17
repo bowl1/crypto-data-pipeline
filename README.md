@@ -1,6 +1,9 @@
 # BTC + ETH Multi-Source Market Data Lakehouse
 
-A production-style data engineering pipeline that ingests hourly OHLCV candlestick data from **Binance** and **Coinbase**, stores it in **AWS S3** as Parquet, transforms it with **dbt + PostgreSQL**, and runs automated data quality checks, all orchestrated by **Airflow**.
+> **Branch: `feature/databricks`** — transformation layer runs on Databricks SQL + Delta Tables.
+> See `master` branch for the PostgreSQL version.
+
+A production-style data engineering pipeline that ingests hourly OHLCV candlestick data from **Binance** and **Coinbase**, stores it in **AWS S3** as Parquet, transforms it with **dbt on Databricks**, and runs automated data quality checks — all orchestrated by **Airflow**.
 
 The focus is producing trusted, queryable, multi-source market data with full observability.
 
@@ -12,37 +15,38 @@ The focus is producing trusted, queryable, multi-source market data with full ob
 | Output | Where |
 |--------|-------|
 | Raw Parquet per source | S3 `raw/ohlcv/source=.../symbol=.../dt=.../` |
-| Joined candles (Binance vs Coinbase diff) | PostgreSQL `marts.mart_ohlcv_joined` |
-| Canonical price with confidence score | PostgreSQL `marts.mart_ohlcv_canonical` |
+| Joined candles (Binance vs Coinbase diff) | Databricks Delta Table `crypto_de.mart_ohlcv_joined` |
+| Canonical price with confidence score | Databricks Delta Table `crypto_de.mart_ohlcv_canonical` |
 | Daily data health report | `reports/dq_report_YYYY-MM-DD.md` + S3 `dq/` |
 
-## Data Flow
+## 🌐 Data Flow
 
 ```
 Binance API  ──┐
-               ├──> AWS S3 (raw Parquet) ──> PostgreSQL (raw) ──> dbt ──> DQ checks ──> report
+               ├──> AWS S3 (raw Parquet) ──> Databricks External Table ──> dbt ──> Delta Tables ──> DQ checks ──> report
 Coinbase API ──┘
 ```
 
 ```
 DAG order:
-setup_tables ──> extract_binance  ──┐
-                                    ├──> dbt_run ──> dbt_test ──> dq_checks ──> publish_report
-                 extract_coinbase ──┘
+extract_binance  ──┐
+                   ├──> dbt_run ──> dbt_test ──> dq_checks ──> publish_report
+extract_coinbase ──┘
 ```
+
+No `setup_tables` task needed — the Databricks external table is registered by each extractor via `databricks_io.py` (idempotent).
 
 ## ⚙️ Tech Stack
 
 - **Ingestion**: Python, Binance REST API, Coinbase REST API
 - **Storage**: AWS S3 (Parquet, Hive partitioning)
-- **Database**: PostgreSQL
-- **Transformation**: dbt (staging + marts)
+- **Warehouse**: Databricks SQL Warehouse + Delta Tables
+- **Transformation**: dbt-databricks (staging + marts)
 - **Orchestration**: Apache Airflow (LocalExecutor)
 - **Data Quality**: dbt tests + custom Python DQ checks
-- **Containerisation**: Docker Compose
+- **Containerisation**: Docker Compose (Airflow only)
 
-
-## Architecture Overview
+## 🏗️ Architecture Overview
 
 ### Project Structure
 
@@ -54,14 +58,14 @@ crypto_de/
 │   ├── sources.py                       # Binance + Coinbase REST API clients
 │   ├── extract_ohlcv.py                 # main extraction entrypoint
 │   ├── normalize.py                     # schema mapping and deduplication
-│   ├── s3_io.py                         # Parquet read/write (S3 or local)
-│   ├── pg_io.py                         # PostgreSQL read/write
+│   ├── s3_io.py                         # Parquet read/write to S3
+│   ├── databricks_io.py                 # register S3 as Databricks external table
 │   └── state.py                         # JSON checkpoint for incremental loads
 ├── dbt/
 │   ├── dbt_project.yml
-│   ├── profiles.yml                     # PostgreSQL connection config
+│   ├── profiles.yml                     # dev (postgres) + databricks targets
 │   └── models/
-│       ├── staging/stg_ohlcv.sql        # union all sources, deduplicate
+│       ├── staging/stg_ohlcv.sql        # reads external table, deduplicates
 │       └── marts/
 │           ├── mart_ohlcv_joined.sql    # Binance vs Coinbase side-by-side
 │           ├── mart_ohlcv_canonical.sql # single trusted price per candle
@@ -70,10 +74,8 @@ crypto_de/
 │   ├── checks.py                        # freshness, completeness, duplicate, diff checks
 │   └── report.py                        # Markdown + Parquet report generation
 ├── orchestration/airflow/dags/
-│   └── crypto_dag.py                    # Airflow DAG wiring it all together
-├── docker/
-│   └── init-db.sql                      # creates crypto_de DB + schemas on first start
-└── docker-compose.yml                   # Airflow + Postgres for local dev
+│   └── crypto_dag.py                    # Airflow DAG
+└── docker-compose.yml                   # Airflow + Postgres (Airflow metadata only)
 ```
 
 ### S3 Partition Structure
@@ -82,17 +84,15 @@ crypto_de/
 s3://<bucket>/crypto/
 ├── raw/ohlcv/source=binance/symbol=BTCUSD/interval=1h/dt=YYYY-MM-DD/part-0.parquet
 ├── raw/ohlcv/source=coinbase/symbol=BTCUSD/interval=1h/dt=YYYY-MM-DD/part-0.parquet
-├── stg/ohlcv/interval=1h/dt=YYYY-MM-DD/part-0.parquet
-├── mart/ohlcv_joined/interval=1h/dt=YYYY-MM-DD/part-0.parquet
-├── mart/ohlcv_canonical/interval=1h/dt=YYYY-MM-DD/part-0.parquet
 └── dq/dt=YYYY-MM-DD/dq_metrics.parquet
 ```
 
+dbt mart outputs live in Databricks Delta Tables (not S3 Parquet files).
 
 ## 📊 Data Model
 
 ### Staging
-- **stg_ohlcv** — cleaned, deduplicated OHLCV candles unioned from all sources
+- **stg_ohlcv** — reads from `raw.raw_ohlcv` Databricks external table, cleans types, deduplicates
 
 ### Marts
 | Table | Description |
@@ -108,16 +108,14 @@ s3://<bucket>/crypto/
 | Both sources, diff > 0.5% | Coinbase (more regulated) + flagged | medium |
 | Single source only | That source's price | low |
 
-
 ## ✨ Key Engineering Features
 
-- **Incremental loads** — `state.py` checkpoints the last successful run per source+symbol, so only new data is fetched each run
-- **Idempotency** — S3 writes overwrite by date partition; PostgreSQL uses `ON CONFLICT DO UPDATE`, so re-running any day is always safe
-- **Hive partitioning** — S3 paths follow `source=.../symbol=.../dt=...` convention for efficient partition pruning
-- **Race condition handling** — `setup_tables` DAG task runs before parallel extractors, guaranteeing the table exists before Binance and Coinbase tasks start
-- **Schema normalisation** — Binance returns list-of-lists; Coinbase returns different column order. Both are mapped to the same schema in `normalize.py`
-- **Separation of concerns** — ingestion, transformation (dbt), and DQ are three fully independent layers
-
+- **Incremental loads** — `state.py` checkpoints the last successful run per source+symbol
+- **Idempotency** — S3 writes overwrite by date partition; `MSCK REPAIR TABLE` re-registers partitions safely
+- **Hive partitioning** — S3 paths follow `source=.../symbol=.../dt=...` for efficient partition pruning in Databricks
+- **External table pattern** — raw data stays in S3 (cheap storage); Databricks adds a queryable layer on top without copying data
+- **Schema normalisation** — Binance and Coinbase have different API response formats; both are mapped to the same schema in `normalize.py`
+- **Separation of concerns** — ingestion (Python), transformation (dbt on Databricks), and DQ are three fully independent layers
 
 ## 🔍 Data Quality Checks
 
@@ -130,20 +128,48 @@ s3://<bucket>/crypto/
 
 Reports are written to `reports/dq_report_YYYY-MM-DD.md` and `s3://.../dq/dt=.../dq_metrics.parquet`.
 
+## 🚀 How to Run
 
-## How to Run
+### Prerequisites
+- Docker + Docker Compose
+- AWS account with an S3 bucket + IAM access key
+- Databricks workspace (free trial at databricks.com) with a SQL Warehouse
+- S3 access configured in Databricks (Settings → AWS credentials)
 
-**Start all services**
+### Setup
+
+1. **Clone and configure**
+```bash
+git clone -b feature/databricks https://github.com/your-username/crypto_de.git
+cd crypto_de
+cp .env.example .env
+# Fill in AWS keys, Databricks host/http_path/token, and S3 bucket in config.yaml
+```
+
+2. **Start Airflow**
 ```bash
 docker-compose up -d
+# Open http://localhost:8080 (user: airflow / password: airflow)
 ```
 
-**Open Airflow UI**
+3. **Trigger the DAG**
+- Find `crypto_ohlcv_pipeline` → toggle ON → click ▶️ Trigger
+
+### Run dbt manually against Databricks
+```bash
+cd dbt
+pip install dbt-databricks
+dbt run --profiles-dir . --target databricks
+dbt test --profiles-dir . --target databricks
 ```
-http://localhost:8080
-Username: airflow
-Password: airflow
-```
+
+### Verify data in Databricks
+After a successful run, open Databricks UI → **Data** tab → `crypto_de` schema:
+- `stg_ohlcv`
+- `mart_ohlcv_joined`
+- `mart_ohlcv_canonical`
+- `mart_data_health_daily`
+
 ## Screenshot
 ![airflow](images/airflow.png)
 ![screenshot](images/sceenshot.png)

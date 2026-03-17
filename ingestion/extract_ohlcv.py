@@ -2,8 +2,9 @@
 Main extraction script. Orchestrates the full ingestion pipeline:
 1. Load config + state
 2. For each source+symbol, fetch data from API
-3. Normalize and write to S3/local
-4. Update state checkpoint
+3. Normalize and write to S3 (Hive-partitioned Parquet)
+4. Register S3 location as Databricks external table
+5. Update state checkpoint
 
 Run directly: python extract_ohlcv.py
 Or with a specific config: python extract_ohlcv.py --config path/to/config.yaml
@@ -23,7 +24,7 @@ from ingestion.sources import BinanceClient, CoinbaseClient
 from ingestion.normalize import load_symbol_mapping, normalize_raw, deduplicate
 from ingestion.state import load_state, save_state, get_last_success, update_last_success
 from ingestion.s3_io import write_raw
-from ingestion.pg_io import get_connection, ensure_table_exists, upsert_raw
+from ingestion.databricks_io import register_external_table
 
 
 def load_config(path: str) -> dict:
@@ -41,7 +42,7 @@ def get_client(source: str):
         raise ValueError(f"Unknown source: {source}")
 
 
-def process_symbol(entry: dict, config: dict, state: dict, pg_conn) -> dict:
+def process_symbol(entry: dict, config: dict, state: dict) -> dict:
     """
     Fetch, normalize, write to S3, and load into postgres for a single source+symbol.
     Returns updated state.
@@ -92,11 +93,6 @@ def process_symbol(entry: dict, config: dict, state: dict, pg_conn) -> dict:
         day_df = day_df.drop(columns=["dt"])
         write_raw(day_df, bucket, prefix, source, symbol_std, interval, dt_str)
 
-    # Step 2: Load into postgres so dbt can read it
-    # Drop the temporary dt column before upserting
-    df_pg = df.drop(columns=["dt"])
-    upsert_raw(df_pg, pg_conn)
-
     # Update state to latest candle time
     max_time = df["open_time_utc"].max()
     state = update_last_success(state, source, symbol_std, max_time)
@@ -119,16 +115,13 @@ def main():
     state_file = config["state_file"]
     state = load_state(state_file)
 
-    # Open a single postgres connection for the whole run (more efficient)
-    print("[extract] Connecting to postgres...")
-    pg_conn = get_connection()
-    ensure_table_exists(pg_conn)
-
     # Process each source+symbol defined in config
     for entry in config["symbols"]:
-        state = process_symbol(entry, config, state, pg_conn)
+        state = process_symbol(entry, config, state)
 
-    pg_conn.close()
+    # Register the S3 prefix as a Databricks external table so dbt can read it
+    print("[extract] Registering Databricks external table...")
+    register_external_table(config["s3"]["bucket"], config["s3"]["prefix"])
 
     # Save updated state so next run knows where to start
     save_state(state_file, state)
