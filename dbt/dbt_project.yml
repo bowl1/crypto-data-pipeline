@@ -14,15 +14,15 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
-# Configure materialization and schema per folder.
-# dbt writes to the postgres schema defined by +schema.
-# profiles.yml sets the base schema to 'staging', and dbt appends the +schema value.
-# Result: staging models → postgres 'staging' schema, mart models → postgres 'marts' schema
+# Configure materialization per folder.
+# On Databricks, tables are Delta format by default.
+# Staging models are views (no data copy, just a named query on top of the external table).
+# Mart models are Delta Tables (ACID transactions, time travel, efficient reads).
 models:
   crypto_de:
     staging:
       +materialized: view
-      +schema: staging
     marts:
       +materialized: table
-      +schema: marts
+      +file_format: delta          # explicit Delta format (Databricks default, but stated clearly)
+      +incremental_strategy: merge # when run incrementally, use Delta MERGE instead of INSERT OVERWRITE
