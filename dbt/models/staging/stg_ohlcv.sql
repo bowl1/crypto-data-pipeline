@@ -1,5 +1,6 @@
--- stg_ohlcv: staging model that reads from the raw postgres table.
--- raw.raw_ohlcv is populated by the ingestion step (extract_ohlcv.py → pg_io.py).
+-- stg_ohlcv: staging model that reads from the Databricks external table.
+-- raw.raw_ohlcv is an external table registered over S3 Parquet files
+-- by the ingestion step (extract_ohlcv.py → databricks_io.py).
 -- We clean types, filter bad rows, and deduplicate here.
 
 with raw as (
@@ -11,19 +12,19 @@ with raw as (
 cleaned as (
 
     select
-        source::varchar           as source,
-        symbol_std::varchar       as symbol_std,
-        interval::varchar         as interval,
-        open_time_utc::timestamp  as open_time_utc,
-        open::double precision    as open,
-        high::double precision    as high,
-        low::double precision     as low,
-        close::double precision   as close,
-        volume::double precision  as volume,
-        ingested_at::timestamp    as ingested_at,
+        CAST(source        AS STRING)    as source,
+        CAST(symbol_std    AS STRING)    as symbol_std,
+        CAST(interval      AS STRING)    as interval,
+        CAST(open_time_utc AS TIMESTAMP) as open_time_utc,
+        CAST(open          AS DOUBLE)    as open,
+        CAST(high          AS DOUBLE)    as high,
+        CAST(low           AS DOUBLE)    as low,
+        CAST(close         AS DOUBLE)    as close,
+        CAST(volume        AS DOUBLE)    as volume,
+        CAST(ingested_at   AS TIMESTAMP) as ingested_at,
 
         -- Add a date column for easy daily aggregations and partitioning
-        open_time_utc::date       as dt
+        CAST(open_time_utc AS DATE)      as dt
 
     from raw
     -- Basic sanity filter: prices must be positive

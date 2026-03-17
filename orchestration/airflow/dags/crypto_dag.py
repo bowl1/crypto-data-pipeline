@@ -1,14 +1,15 @@
 """
 Airflow DAG for the crypto data engineering pipeline.
-Runs daily to fetch OHLCV data, transform with dbt, and run quality checks.
+Runs daily to fetch OHLCV data, transform with dbt (Databricks), and run quality checks.
 
 Pipeline order:
-  setup_tables ──> extract_binance  ──┐
-                                      ├──> run_dbt_models ──> run_dbt_tests ──> run_dq_checks ──> publish_report
-                   extract_coinbase ──┘
+  extract_binance  ──┐
+                     ├──> run_dbt_models ──> run_dbt_tests ──> run_dq_checks ──> publish_report
+  extract_coinbase ──┘
 
-setup_tables runs first to create raw.raw_ohlcv before the parallel extractors start.
-This eliminates the race condition where both extractors try to CREATE TABLE simultaneously.
+Each extractor writes raw Parquet to S3, then registers it as a Databricks external table.
+dbt runs on Databricks SQL Warehouse (--target databricks).
+No setup_tables task needed — Databricks external table is idempotent per extractor.
 """
 
 import os
@@ -37,19 +38,6 @@ default_args = {
 
 # ── Task functions ─────────────────────────────────────────────────────────────
 
-def setup_tables(**context):
-    """
-    Create raw.raw_ohlcv table before the parallel extractors run.
-    By running this as a dedicated upstream task, we guarantee the table
-    exists before binance and coinbase tasks start - no race condition.
-    """
-    from ingestion.pg_io import get_connection, ensure_table_exists
-    pg_conn = get_connection()
-    ensure_table_exists(pg_conn)
-    pg_conn.close()
-    print("[airflow] Table setup complete")
-
-
 def extract_binance(**context):
     """
     Fetch OHLCV data from Binance for all configured symbols.
@@ -60,7 +48,7 @@ def extract_binance(**context):
     from ingestion.normalize import normalize_raw, deduplicate
     from ingestion.state import load_state, save_state, get_last_success, update_last_success
     from ingestion.s3_io import write_raw
-    from ingestion.pg_io import get_connection, upsert_raw
+    from ingestion.databricks_io import register_external_table
     from datetime import datetime, timedelta, timezone
 
     config_path = os.path.join(PROJECT_ROOT, "config.yaml")
@@ -70,8 +58,6 @@ def extract_binance(**context):
     state_file = os.path.join(PROJECT_ROOT, config["state_file"])
     state = load_state(state_file)
     client = BinanceClient()
-
-    pg_conn = get_connection()
 
     for entry in config["symbols"]:
         if entry["source"] != "binance":
@@ -106,13 +92,12 @@ def extract_binance(**context):
                 "binance", symbol_std, interval, dt_str
             )
 
-        # Load into postgres so dbt can read it
-        upsert_raw(df.drop(columns=["dt"]), pg_conn)
-
         max_time = df["open_time_utc"].max()
         state = update_last_success(state, "binance", symbol_std, max_time)
 
-    pg_conn.close()
+    # Register S3 location as Databricks external table so dbt can read it
+    register_external_table(config["s3"]["bucket"], config["s3"]["prefix"])
+
     save_state(state_file, state)
     print("[airflow] Binance extraction complete")
 
@@ -127,7 +112,7 @@ def extract_coinbase(**context):
     from ingestion.normalize import normalize_raw, deduplicate
     from ingestion.state import load_state, save_state, get_last_success, update_last_success
     from ingestion.s3_io import write_raw
-    from ingestion.pg_io import get_connection, upsert_raw
+    from ingestion.databricks_io import register_external_table
     from datetime import datetime, timedelta, timezone
 
     config_path = os.path.join(PROJECT_ROOT, "config.yaml")
@@ -137,8 +122,6 @@ def extract_coinbase(**context):
     state_file = os.path.join(PROJECT_ROOT, config["state_file"])
     state = load_state(state_file)
     client = CoinbaseClient()
-
-    pg_conn = get_connection()
 
     for entry in config["symbols"]:
         if entry["source"] != "coinbase":
@@ -173,13 +156,12 @@ def extract_coinbase(**context):
                 "coinbase", symbol_std, interval, dt_str
             )
 
-        # Load into postgres so dbt can read it
-        upsert_raw(df.drop(columns=["dt"]), pg_conn)
-
         max_time = df["open_time_utc"].max()
         state = update_last_success(state, "coinbase", symbol_std, max_time)
 
-    pg_conn.close()
+    # Register S3 location as Databricks external table so dbt can read it
+    register_external_table(config["s3"]["bucket"], config["s3"]["prefix"])
+
     save_state(state_file, state)
     print("[airflow] Coinbase extraction complete")
 
@@ -198,17 +180,15 @@ def run_dq_checks(**context):
     with open(config_path) as f:
         config = yaml.safe_load(f)
 
-    # Connect to postgres using SQLAlchemy (pandas read_sql needs it)
-    pg_host = os.environ.get("POSTGRES_HOST", "postgres")
-    pg_user = os.environ.get("POSTGRES_USER", "crypto")
-    pg_pass = os.environ.get("POSTGRES_PASSWORD", "crypto")
-    pg_db   = os.environ.get("POSTGRES_DB", "crypto_de")
-    engine = create_engine(f"postgresql+psycopg2://{pg_user}:{pg_pass}@{pg_host}/{pg_db}")
-
-    # Read the dbt output tables (dbt writes to the 'staging' and 'marts' schemas)
-    stg_df    = pd.read_sql("SELECT * FROM staging.stg_ohlcv", engine)
-    joined_df = pd.read_sql("SELECT * FROM marts.mart_ohlcv_joined", engine)
-    engine.dispose()
+    # Connect to Databricks SQL Warehouse to read dbt output tables
+    from databricks import sql as dbsql
+    with dbsql.connect(
+        server_hostname=os.environ["DATABRICKS_HOST"],
+        http_path=os.environ["DATABRICKS_HTTP_PATH"],
+        access_token=os.environ["DATABRICKS_TOKEN"],
+    ) as conn:
+        stg_df    = pd.read_sql("SELECT * FROM crypto_de.stg_ohlcv", conn)
+        joined_df = pd.read_sql("SELECT * FROM crypto_de.mart_ohlcv_joined", conn)
 
     results = run_all_checks(stg_df, joined_df, config=config)
 
@@ -266,12 +246,6 @@ with DAG(
     tags=["crypto", "data-engineering"],
 ) as dag:
 
-    # Task 0: Create table before parallel tasks start (eliminates race condition)
-    task_setup = PythonOperator(
-        task_id="setup_tables",
-        python_callable=setup_tables,
-    )
-
     # Task 1a: Extract Binance data (runs in parallel with coinbase)
     task_extract_binance = PythonOperator(
         task_id="extract_binance_ohlcv",
@@ -288,7 +262,7 @@ with DAG(
     # Uses BashOperator because dbt has its own CLI; easier than wrapping in Python
     task_dbt_run = BashOperator(
         task_id="run_dbt_models",
-        bash_command=f"cd {PROJECT_ROOT}/dbt && dbt run --profiles-dir .",
+        bash_command=f"cd {PROJECT_ROOT}/dbt && dbt run --profiles-dir . --target databricks",
     )
 
     # Task 3: Run dbt tests (schema + data tests defined in schema.yml)
@@ -296,7 +270,7 @@ with DAG(
         task_id="run_dbt_tests",
         bash_command=(
             f"cd {PROJECT_ROOT}/dbt && "
-            "dbt test --profiles-dir ."
+            "dbt test --profiles-dir . --target databricks"
         ),
     )
 
@@ -313,9 +287,9 @@ with DAG(
     )
 
     # ── Dependencies ────────────────────────────────────────────────────────────
-    # setup_tables ──> extract_binance  ──┐
-    #                                     ├──> dbt_run ──> dbt_test ──> dq_checks ──> publish
-    #                  extract_coinbase ──┘
+    # extract_binance  ──┐
+    #                    ├──> dbt_run ──> dbt_test ──> dq_checks ──> publish
+    # extract_coinbase ──┘
 
-    task_setup >> [task_extract_binance, task_extract_coinbase] >> task_dbt_run
+    [task_extract_binance, task_extract_coinbase] >> task_dbt_run
     task_dbt_run >> task_dbt_test >> task_dq_checks >> task_publish
