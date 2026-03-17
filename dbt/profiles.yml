@@ -1,0 +1,22 @@
+crypto_de:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST', 'localhost') }}"
+      port: 5432
+      user: "{{ env_var('POSTGRES_USER', 'crypto') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD', 'crypto') }}"
+      dbname: crypto_de
+      schema: staging     # dbt writes staging models here
+      threads: 4
+
+    prod:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST') }}"
+      port: 5432
+      user: "{{ env_var('POSTGRES_USER') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD') }}"
+      dbname: crypto_de
+      schema: staging
+      threads: 4

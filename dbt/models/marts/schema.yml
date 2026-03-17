@@ -1,0 +1,91 @@
+version: 2
+
+models:
+  - name: mart_ohlcv_joined
+    description: >
+      Side-by-side comparison of Binance and Coinbase OHLCV data.
+      Full outer join on (symbol_std, interval, open_time_utc).
+      Includes price diff metrics and flags for large divergences.
+    columns:
+      - name: symbol_std
+        description: Standardized symbol (e.g. BTCUSD)
+        tests:
+          - not_null
+
+      - name: open_time_utc
+        description: UTC timestamp of candle open
+        tests:
+          - not_null
+
+      - name: missing_source
+        description: Which source is missing data for this candle
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['none', 'binance', 'coinbase', 'both']
+
+      - name: flag_large_diff
+        description: True if price diverges more than 0.5% between sources
+        tests:
+          - not_null
+
+  - name: mart_ohlcv_canonical
+    description: >
+      Single canonical OHLCV price per candle, blending both sources.
+      Use this table for downstream analysis. confidence field indicates data quality.
+    columns:
+      - name: symbol_std
+        description: Standardized symbol (e.g. BTCUSD)
+        tests:
+          - not_null
+
+      - name: open_time_utc
+        description: UTC timestamp of candle open
+        tests:
+          - not_null
+
+      - name: canonical_close
+        description: Best estimate close price
+        tests:
+          - not_null
+
+      - name: confidence
+        description: Confidence level for canonical price
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['high', 'medium', 'low']
+
+      - name: method
+        description: Method used to compute canonical price
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['avg', 'single_trusted', 'single_source']
+
+  - name: mart_data_health_daily
+    description: >
+      Daily data quality health metrics per source+symbol.
+      Use for monitoring and alerting.
+    columns:
+      - name: dt
+        description: Date
+        tests:
+          - not_null
+
+      - name: symbol_std
+        description: Standardized symbol
+        tests:
+          - not_null
+
+      - name: source
+        description: Data source
+        tests:
+          - not_null
+
+      - name: health_status
+        description: Overall health status for this day/source/symbol combo
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['OK', 'WARN']

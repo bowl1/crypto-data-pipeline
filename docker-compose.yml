@@ -1,0 +1,102 @@
+version: "3.8"
+
+# Airflow + Postgres setup for local development.
+#
+# Usage:
+#   cp .env.example .env        # fill in your AWS keys
+#   docker-compose up -d
+#   Open http://localhost:8080  (user: airflow, password: airflow)
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.8.0
+  env_file:
+    - .env    # loads AWS keys and postgres credentials
+  environment:
+    # Airflow metadata DB (separate from our crypto_de data DB)
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: "81HqDtbqAywKSOumSha3BhWNOdQ26slT6K0YaZeZyPs="
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "crypto-de-secret"
+    # Tell our pipeline where to find project code
+    CRYPTO_DE_ROOT: /opt/airflow/crypto_de
+    PYTHONPATH: /opt/airflow/crypto_de
+    # Install pipeline dependencies into the Airflow container at startup
+    _PIP_ADDITIONAL_REQUIREMENTS: "requests==2.31.0 pandas==2.0.3 pyarrow==14.0.0 boto3==1.34.0 s3fs==2024.3.1 dbt-postgres==1.7.0 psycopg2-binary==2.9.9 pyyaml==6.0.1"
+    # Postgres connection for the crypto_de database
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    POSTGRES_DB: crypto_de
+    POSTGRES_USER: crypto
+    POSTGRES_PASSWORD: crypto
+  volumes:
+    - .:/opt/airflow/crypto_de
+    - ./orchestration/airflow/dags:/opt/airflow/dags
+    - airflow_logs:/opt/airflow/logs
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+
+services:
+  # ── Postgres: runs both the Airflow metadata DB and our crypto_de data DB ────
+  # The init script creates both databases on first start.
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow          # default DB for Airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # This SQL file runs automatically on first start to create crypto_de DB
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "5432:5432"
+
+  # ── Airflow Init: runs DB migrations and creates admin user ──────────────────
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db init
+        airflow users create \
+          --username airflow \
+          --password airflow \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com
+    restart: "no"
+
+  # ── Airflow Webserver: UI at localhost:8080 ───────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ── Airflow Scheduler: picks up DAGs and runs tasks ──────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+
+volumes:
+  postgres_data:
+  airflow_logs:

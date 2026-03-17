@@ -1,0 +1,28 @@
+name: crypto_de
+version: "1.0.0"
+config-version: 2
+
+profile: crypto_de
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# Configure materialization and schema per folder.
+# dbt writes to the postgres schema defined by +schema.
+# profiles.yml sets the base schema to 'staging', and dbt appends the +schema value.
+# Result: staging models → postgres 'staging' schema, mart models → postgres 'marts' schema
+models:
+  crypto_de:
+    staging:
+      +materialized: view
+      +schema: staging
+    marts:
+      +materialized: table
+      +schema: marts

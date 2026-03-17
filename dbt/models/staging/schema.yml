@@ -1,0 +1,80 @@
+version: 2
+
+# ── Source definition ──────────────────────────────────────────────────────────
+# This tells dbt where raw data lives (the postgres table loaded by ingestion).
+# `dbt source freshness` can check how old the raw data is.
+sources:
+  - name: raw
+    schema: raw          # postgres schema name
+    description: Raw OHLCV data loaded from S3 by the ingestion pipeline
+    tables:
+      - name: raw_ohlcv
+        description: Raw candlestick data from all exchanges before any transformation
+        loaded_at_field: ingested_at   # used by dbt source freshness checks
+        freshness:
+          warn_after: {count: 2, period: hour}
+          error_after: {count: 6, period: hour}
+
+# ── Model definitions ──────────────────────────────────────────────────────────
+models:
+  - name: stg_ohlcv
+    description: >
+      Cleaned and deduplicated OHLCV data from all sources.
+      This is the single source of truth for all downstream models.
+    columns:
+      - name: source
+        description: Data source name (binance or coinbase)
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['binance', 'coinbase']
+
+      - name: symbol_std
+        description: Standardized trading pair symbol (e.g. BTCUSD, ETHUSD)
+        tests:
+          - not_null
+
+      - name: interval
+        description: Candle interval (e.g. 1h)
+        tests:
+          - not_null
+
+      - name: open_time_utc
+        description: UTC timestamp of candle open
+        tests:
+          - not_null
+
+      - name: open
+        description: Opening price
+        tests:
+          - not_null
+
+      - name: high
+        description: Highest price during the candle period
+        tests:
+          - not_null
+
+      - name: low
+        description: Lowest price during the candle period
+        tests:
+          - not_null
+
+      - name: close
+        description: Closing price
+        tests:
+          - not_null
+
+      - name: volume
+        description: Trading volume during the candle period
+        tests:
+          - not_null
+
+      - name: ingested_at
+        description: Timestamp when this record was fetched from the API
+        tests:
+          - not_null
+
+      - name: dt
+        description: Date of the candle (derived from open_time_utc)
+        tests:
+          - not_null

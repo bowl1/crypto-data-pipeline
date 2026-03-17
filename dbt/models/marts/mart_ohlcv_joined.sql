@@ -1,0 +1,109 @@
+-- mart_ohlcv_joined: Side-by-side comparison of Binance vs Coinbase prices.
+-- This is the key table for detecting price discrepancies between exchanges.
+-- Use it to spot data quality issues or genuine arbitrage opportunities.
+
+with binance as (
+
+    select
+        symbol_std,
+        interval,
+        open_time_utc,
+        dt,
+        open    as open_binance,
+        high    as high_binance,
+        low     as low_binance,
+        close   as close_binance,
+        volume  as vol_binance
+    from {{ ref('stg_ohlcv') }}
+    where source = 'binance'
+
+),
+
+coinbase as (
+
+    select
+        symbol_std,
+        interval,
+        open_time_utc,
+        dt,
+        open    as open_coinbase,
+        high    as high_coinbase,
+        low     as low_coinbase,
+        close   as close_coinbase,
+        volume  as vol_coinbase
+    from {{ ref('stg_ohlcv') }}
+    where source = 'coinbase'
+
+),
+
+joined as (
+
+    -- Full outer join so we keep candles that exist in only one source
+    -- This is intentional: missing candles on one side is a data quality signal
+    select
+        coalesce(b.symbol_std,      c.symbol_std)      as symbol_std,
+        coalesce(b.interval,        c.interval)        as interval,
+        coalesce(b.open_time_utc,   c.open_time_utc)   as open_time_utc,
+        coalesce(b.dt,              c.dt)              as dt,
+
+        b.open_binance,
+        b.high_binance,
+        b.low_binance,
+        b.close_binance,
+        b.vol_binance,
+
+        c.open_coinbase,
+        c.high_coinbase,
+        c.low_coinbase,
+        c.close_coinbase,
+        c.vol_coinbase
+
+    from binance b
+    full outer join coinbase c
+        on  b.symbol_std    = c.symbol_std
+        and b.interval      = c.interval
+        and b.open_time_utc = c.open_time_utc
+
+)
+
+select
+    symbol_std,
+    interval,
+    open_time_utc,
+    dt,
+
+    close_binance,
+    close_coinbase,
+    vol_binance,
+    vol_coinbase,
+
+    -- Absolute price difference between the two sources
+    abs(close_binance - close_coinbase) as abs_diff_close,
+
+    -- Percentage difference relative to Binance price
+    -- We divide by Binance because it has higher volume and is the primary reference
+    case
+        when close_binance is not null and close_binance != 0
+        then abs(close_binance - close_coinbase) / close_binance * 100
+        else null
+    end as pct_diff_close,
+
+    -- Which sources are missing for this candle?
+    case
+        when close_binance is null  and close_coinbase is null  then 'both'
+        when close_binance is null  and close_coinbase is not null then 'binance'
+        when close_binance is not null and close_coinbase is null  then 'coinbase'
+        else 'none'
+    end as missing_source,
+
+    -- Flag candles where prices diverge more than 0.5% (config threshold)
+    -- This could mean a data error or genuine market dislocation
+    case
+        when close_binance is not null
+         and close_coinbase is not null
+         and abs(close_binance - close_coinbase) / close_binance * 100 > 0.5
+        then true
+        else false
+    end as flag_large_diff
+
+from joined

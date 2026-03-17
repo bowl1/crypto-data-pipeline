@@ -1,0 +1,28 @@
+symbols:
+  - source: binance
+    source_symbol: BTCUSDT
+    symbol_std: BTCUSD
+  - source: binance
+    source_symbol: ETHUSDT
+    symbol_std: ETHUSD
+  - source: coinbase
+    source_symbol: BTC-USD
+    symbol_std: BTCUSD
+  - source: coinbase
+    source_symbol: ETH-USD
+    symbol_std: ETHUSD
+
+interval: "1h"
+lookback_hours: 48  # overlap window for incremental loads to catch late-arriving data
+
+s3:
+  bucket: crypto-de
+  prefix: crypto
+
+dq:
+  expected_candles_per_day: 24
+  max_missing_candles: 2
+  max_freshness_lag_minutes: 90
+  large_diff_threshold_pct: 0.5
+
+state_file: state/last_success.json
