@@ -155,7 +155,7 @@ docker-compose up -d
 ```
 
  **Trigger the DAG**
-- Find `crypto_ohlcv_pipeline` → toggle ON → click ▶️ Trigger
+- Find `crypto_ohlcv_pipeline` → toggle ON → click Trigger
 
 
 ## Screenshot
