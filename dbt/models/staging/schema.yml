@@ -1,11 +1,11 @@
 version: 2
 
 # ── Source definition ──────────────────────────────────────────────────────────
-# This tells dbt where raw data lives (the postgres table loaded by ingestion).
+# This tells dbt where raw data lives (the Databricks Delta table registered by ingestion).
 # `dbt source freshness` can check how old the raw data is.
 sources:
   - name: raw
-    schema: raw          # postgres schema name
+    schema: raw
     description: Raw OHLCV data loaded from S3 by the ingestion pipeline
     tables:
       - name: raw_ohlcv

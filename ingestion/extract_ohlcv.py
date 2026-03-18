@@ -3,7 +3,7 @@ Main extraction script. Orchestrates the full ingestion pipeline:
 1. Load config + state
 2. For each source+symbol, fetch data from API
 3. Normalize and write to S3 (Hive-partitioned Parquet)
-4. Register S3 location as Databricks external table
+4. Register the shared S3 raw prefix as a Databricks Delta table
 5. Update state checkpoint
 
 Run directly: python extract_ohlcv.py
@@ -44,7 +44,7 @@ def get_client(source: str):
 
 def process_symbol(entry: dict, config: dict, state: dict) -> dict:
     """
-    Fetch, normalize, write to S3, and load into postgres for a single source+symbol.
+    Fetch, normalize, and write Hive-partitioned raw Parquet for a single source+symbol.
     Returns updated state.
     """
     source = entry["source"]
@@ -119,8 +119,8 @@ def main():
     for entry in config["symbols"]:
         state = process_symbol(entry, config, state)
 
-    # Register the S3 prefix as a Databricks external table so dbt can read it
-    print("[extract] Registering Databricks external table...")
+    # Register the shared S3 prefix as a Databricks Delta table so dbt can read it
+    print("[extract] Registering Databricks raw Delta table...")
     register_external_table(config["s3"]["bucket"], config["s3"]["prefix"])
 
     # Save updated state so next run knows where to start

@@ -1,6 +1,6 @@
 """
 Databricks I/O helper.
-After writing raw Parquet to S3, convert it to a Delta Table so dbt can
+After writing raw Parquet to S3, convert the shared raw prefix to a Delta Table so dbt can
 read it via {{ source('raw', 'raw_ohlcv') }} with full Delta Lake benefits:
   - ACID transactions (safe concurrent writes)
   - Time travel (query previous versions)

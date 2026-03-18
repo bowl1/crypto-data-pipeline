@@ -3,8 +3,8 @@
 -- Alert if missing_candles > 2 or freshness_lag_hours > 2.
 --
 -- Materialization: incremental Delta table, keyed on (dt, symbol_std, source).
--- Each daily run merges the latest health metrics — previous days are never recomputed
--- unless the pipeline is backfilled.
+-- This model is merge-backed and idempotent, but it still recomputes health metrics
+-- from the current staging dataset on each run rather than filtering to only new days.
 
 {{
     config(

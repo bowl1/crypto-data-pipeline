@@ -1,8 +1,5 @@
 # BTC + ETH Multi-Source Market Data Lakehouse
 
-> **Branch: `feature/databricks`** — transformation layer runs on Databricks SQL + Delta Tables.
-> See `master` branch for the PostgreSQL version.
-
 A production-style data engineering pipeline that ingests hourly OHLCV candlestick data from **Binance** and **Coinbase**, stores it in **AWS S3** as Parquet, transforms it with **dbt on Databricks**, and runs automated data quality checks — all orchestrated by **Airflow**.
 
 The focus is producing trusted, queryable, multi-source market data with full observability.
@@ -14,7 +11,7 @@ The focus is producing trusted, queryable, multi-source market data with full ob
 **Outputs**:
 | Output | Where |
 |--------|-------|
-| Raw Parquet per source | S3 `raw/ohlcv/source=.../symbol=.../dt=.../` |
+| Raw Parquet per source | S3 `raw/ohlcv/source=.../symbol_std=.../dt=.../` |
 | Joined candles (Binance vs Coinbase diff) | Databricks Delta Table `crypto_de.mart_ohlcv_joined` |
 | Canonical price with confidence score | Databricks Delta Table `crypto_de.mart_ohlcv_canonical` |
 | Daily data health report | `reports/dq_report_YYYY-MM-DD.md` + S3 `dq/` |
@@ -23,7 +20,7 @@ The focus is producing trusted, queryable, multi-source market data with full ob
 
 ```
 Binance API  ──┐
-               ├──> S3 raw Parquet ──> CONVERT TO DELTA ──> raw.raw_ohlcv (external Delta)
+               ├──> S3 raw Parquet ──> register_raw_table ──> raw.raw_ohlcv (external Delta)
 Coinbase API ──┘                                                     │
                                                                      ▼
                                                           stg_ohlcv (Silver Delta table)
@@ -40,7 +37,7 @@ Coinbase API ──┘                                                     │
 ```
 DAG order:
 extract_binance  ──┐
-                   ├──> dbt_run ──> dbt_test ──> dq_checks ──> publish_report
+                   ├──> register_raw_table ──> dbt_run ──> dbt_test ──> dq_checks ──> publish_report
 extract_coinbase ──┘
 ```
 
@@ -48,11 +45,11 @@ extract_coinbase ──┘
 
 | Layer | Table | Format | Description |
 |-------|-------|--------|-------------|
-| **Raw** | `raw.raw_ohlcv` | External Delta | S3 Parquet converted to Delta in place — no data moved |
+| **Raw** | `raw.raw_ohlcv` | External Delta | S3 Parquet converted to Delta in place after both extractors finish — no data moved |
 | **Silver** | `stg_ohlcv` | Managed Delta | Cleaned, typed, deduplicated — full rebuild each run |
 | **Gold** | `mart_ohlcv_joined` | Managed Delta | Incremental MERGE — only new candles processed |
 | **Gold** | `mart_ohlcv_canonical` | Managed Delta | Incremental MERGE — trusted price with confidence score |
-| **Gold** | `mart_data_health_daily` | Managed Delta | Incremental MERGE — daily health metrics per source |
+| **Gold** | `mart_data_health_daily` | Managed Delta | Merge-backed daily health metrics per source |
 
 Raw uses `CONVERT TO DELTA` which adds a `_delta_log/` transaction log to the existing S3 Parquet files — no data duplication, full Delta benefits (time travel, ACID, schema enforcement).
 
@@ -64,9 +61,8 @@ Raw uses `CONVERT TO DELTA` which adds a `_delta_log/` transaction log to the ex
 - **Transformation**: dbt-databricks (staging + marts)
 - **Orchestration**: Apache Airflow (LocalExecutor)
 - **Data Quality**: dbt tests + custom Python DQ checks
-- **Containerisation**: Docker Compose (Airflow only)
+- **Containerisation**: Docker Compose 
 
-## 🏗️ Architecture Overview
 
 ### Project Structure
 
@@ -79,7 +75,7 @@ crypto_de/
 │   ├── extract_ohlcv.py                 # main extraction entrypoint
 │   ├── normalize.py                     # schema mapping and deduplication
 │   ├── s3_io.py                         # Parquet read/write to S3
-│   ├── databricks_io.py                 # register S3 as Databricks external table
+│   ├── databricks_io.py                 # register the shared S3 raw prefix as a Databricks Delta table
 │   └── state.py                         # JSON checkpoint for incremental loads
 ├── dbt/
 │   ├── dbt_project.yml
@@ -102,8 +98,8 @@ crypto_de/
 
 ```
 s3://<bucket>/crypto/
-├── raw/ohlcv/source=binance/symbol=BTCUSD/interval=1h/dt=YYYY-MM-DD/part-0.parquet
-├── raw/ohlcv/source=coinbase/symbol=BTCUSD/interval=1h/dt=YYYY-MM-DD/part-0.parquet
+├── raw/ohlcv/source=binance/symbol_std=BTCUSD/interval=1h/dt=YYYY-MM-DD/part-0.parquet
+├── raw/ohlcv/source=coinbase/symbol_std=BTCUSD/interval=1h/dt=YYYY-MM-DD/part-0.parquet
 └── dq/dt=YYYY-MM-DD/dq_metrics.parquet
 ```
 
@@ -132,9 +128,10 @@ dbt mart outputs live in Databricks Delta Tables (not S3 Parquet files).
 
 - **Full Delta lakehouse layering** — raw (external Delta) → Silver (managed Delta) → Gold (incremental Delta MERGE). Every layer has ACID transactions, time travel, and schema enforcement
 - **Incremental Gold layer** — mart models use `{% if is_incremental() %}` with a 48h lookback window. Delta MERGE updates existing rows and inserts new ones atomically — no full rebuild each run
+- **Single raw registration step** — after both extractors finish, `register_raw_table` converts the shared S3 raw prefix to Delta and refreshes the Databricks raw table once, avoiding concurrent registration against the same location
 - **CONVERT TO DELTA** — raw S3 Parquet is converted to Delta format in place via `databricks_io.py`. Adds a `_delta_log/` transaction log without moving or duplicating data
 - **Incremental ingestion** — `state.py` checkpoints the last successful run per source+symbol so only new candles are fetched from the APIs
-- **Hive partitioning** — S3 paths follow `source=.../symbol=.../dt=...` for efficient partition pruning; Databricks uses these to skip irrelevant files
+- **Hive partitioning** — S3 paths follow `source=.../symbol_std=.../dt=...` for efficient partition pruning; Databricks uses these to skip irrelevant files
 - **Schema normalisation** — Binance (list-of-lists) and Coinbase (different column order) are both mapped to the same schema in `normalize.py` before any data touches storage
 - **Separation of concerns** — ingestion (Python + S3), transformation (dbt on Databricks), and DQ are three fully independent layers
 
@@ -151,46 +148,20 @@ Reports are written to `reports/dq_report_YYYY-MM-DD.md` and `s3://.../dq/dt=...
 
 ## 🚀 How to Run
 
-### Prerequisites
-- Docker + Docker Compose
-- AWS account with an S3 bucket + IAM access key
-- Databricks workspace (free trial at databricks.com) with a SQL Warehouse
-- S3 access configured in Databricks (Settings → AWS credentials)
-
-### Setup
-
-1. **Clone and configure**
-```bash
-git clone -b feature/databricks https://github.com/your-username/crypto_de.git
-cd crypto_de
-cp .env.example .env
-# Fill in AWS keys, Databricks host/http_path/token, and S3 bucket in config.yaml
-```
-
-2. **Start Airflow**
+ **Start Airflow**
 ```bash
 docker-compose up -d
 # Open http://localhost:8080 (user: airflow / password: airflow)
 ```
 
-3. **Trigger the DAG**
+ **Trigger the DAG**
 - Find `crypto_ohlcv_pipeline` → toggle ON → click ▶️ Trigger
 
-### Run dbt manually against Databricks
-```bash
-cd dbt
-pip install dbt-databricks
-dbt run --profiles-dir . --target databricks
-dbt test --profiles-dir . --target databricks
-```
-
-### Verify data in Databricks
-After a successful run, open Databricks UI → **Data** tab → `crypto_de` schema:
-- `stg_ohlcv`
-- `mart_ohlcv_joined`
-- `mart_ohlcv_canonical`
-- `mart_data_health_daily`
 
 ## Screenshot
 ![airflow](images/airflow.png)
 ![screenshot](images/sceenshot.png)
+![report](images/report_2.png)
+![AWS](images/AWS_S3.png)
+![databricks](images/databricks.png)
+![delta](images/delta_table.png)

@@ -19,7 +19,7 @@ def _local_path(bucket: str, prefix: str, source: str, symbol_std: str, interval
     base_dir = bucket.replace("local://", "")
     return os.path.join(
         base_dir, prefix, "raw", "ohlcv",
-        f"source={source}", f"symbol={symbol_std}",
+        f"source={source}", f"symbol_std={symbol_std}",
         f"interval={interval}", f"dt={dt}",
         "part-0.parquet"
     )
@@ -29,9 +29,17 @@ def _s3_path(bucket: str, prefix: str, source: str, symbol_std: str, interval: s
     """Build the S3 path using Hive partitioning convention."""
     return (
         f"s3://{bucket}/{prefix}/raw/ohlcv"
-        f"/source={source}/symbol={symbol_std}"
+        f"/source={source}/symbol_std={symbol_std}"
         f"/interval={interval}/dt={dt}/part-0.parquet"
     )
+
+
+def _downcast_timestamps(df: pd.DataFrame) -> pd.DataFrame:
+    """Cast all datetime columns to microsecond precision (Spark/Delta compatible)."""
+    for col in df.columns:
+        if pd.api.types.is_datetime64_any_dtype(df[col]):
+            df[col] = df[col].dt.as_unit("us")
+    return df
 
 
 def write_raw(df: pd.DataFrame, bucket: str, prefix: str,
@@ -41,17 +49,18 @@ def write_raw(df: pd.DataFrame, bucket: str, prefix: str,
     dt should be a date string like '2024-01-15'.
     Uses Hive-style partitioning for efficient partition pruning.
     """
+    df = _downcast_timestamps(df)
     if _is_local(bucket):
         path = _local_path(bucket, prefix, source, symbol_std, interval, dt)
         # Create the directory tree if it doesn't exist
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        df.to_parquet(path, index=False)
+        df.to_parquet(path, index=False, coerce_timestamps="us", allow_truncated_timestamps=True)
         print(f"[s3_io] Wrote {len(df)} rows to LOCAL: {path}")
     else:
         path = _s3_path(bucket, prefix, source, symbol_std, interval, dt)
         # s3fs is installed and pandas uses it automatically for s3:// paths
         # AWS credentials must be configured via env vars or ~/.aws/credentials
-        df.to_parquet(path, index=False, storage_options={"anon": False})
+        df.to_parquet(path, index=False, storage_options={"anon": False}, coerce_timestamps="us", allow_truncated_timestamps=True)
         print(f"[s3_io] Wrote {len(df)} rows to S3: {path}")
 
 
@@ -90,9 +99,21 @@ def write_parquet(df: pd.DataFrame, s3_path: str) -> None:
     Generic write to any s3:// or local path.
     Useful for writing DQ reports or other one-off files.
     """
+    df = _downcast_timestamps(df)
     if s3_path.startswith("s3://"):
-        df.to_parquet(s3_path, index=False, storage_options={"anon": False})
+        df.to_parquet(
+            s3_path,
+            index=False,
+            storage_options={"anon": False},
+            coerce_timestamps="us",
+            allow_truncated_timestamps=True,
+        )
     else:
         os.makedirs(os.path.dirname(s3_path), exist_ok=True)
-        df.to_parquet(s3_path, index=False)
+        df.to_parquet(
+            s3_path,
+            index=False,
+            coerce_timestamps="us",
+            allow_truncated_timestamps=True,
+        )
     print(f"[s3_io] Wrote {len(df)} rows to {s3_path}")
