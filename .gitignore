@@ -30,6 +30,7 @@ state/
 # IDE
 .vscode/
 .idea/
+.claude/
 
 # Pytest
 .pytest_cache/
